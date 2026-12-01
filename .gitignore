@@ -1,0 +1,8 @@
+/target/
+*.log
+/neon-permissions.json
+/.env
+/.env.*
+/ONE_SHOT_PROMPT.md
+/RESOURCE_TASK.md
+/docs/ai/

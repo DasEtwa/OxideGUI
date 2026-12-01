@@ -1,0 +1,13 @@
+[package]
+name = "oxide-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A standalone, zero-dependency software 2D GUI framework written entirely in Rust."
+
+# Zero external dependencies by design.
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]

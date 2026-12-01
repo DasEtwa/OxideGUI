@@ -1,0 +1,6 @@
+# Project-local linker configuration for x86_64-pc-windows-gnu.
+# Ensures rustc uses its bundled self-contained MinGW import libraries and
+# libgcc/libgcc_eh archives so linking succeeds reliably even when LLVM-MinGW
+# (which omits GNU libgcc/libgcc_eh) is installed on PATH.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

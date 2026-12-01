@@ -1,0 +1,13 @@
+[package]
+name = "oxide-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OxideOS: fictional desktop operating system interface built exclusively on the public OxideGUI API."
+
+[dependencies]
+oxide-gui = { path = "../oxide-gui" }
+
+[dev-dependencies]
+
+[build-dependencies]

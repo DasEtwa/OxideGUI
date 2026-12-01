@@ -1,0 +1,12 @@
+Welcome to OxideOS!
+===================
+
+This desktop environment is built 100% in Rust on top of the
+zero-dependency OxideGUI software rendering framework.
+
+Try out:
+  - Typing, selecting text (Shift+Arrows or mouse drag)
+  - Copy / Cut / Paste (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A)
+  - Saving changes directly to disk and reopening files
+  - Opening Settings to switch Light/Dark themes & wallpapers
+  - Exploring the Widget Laboratory for all 20+ GUI widgets!
