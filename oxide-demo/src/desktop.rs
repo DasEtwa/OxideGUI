@@ -323,6 +323,14 @@ impl OxideOsApp {
         )
     }
 
+    fn clock_rects(viewport: Size) -> (Rect, Rect) {
+        let tb = Self::taskbar_rect(viewport);
+        (
+            Rect::new(tb.right_i32() - 122, tb.y + 3, 114, 20),
+            Rect::new(tb.right_i32() - 122, tb.y + 22, 114, 18),
+        )
+    }
+
     fn start_button_rect(viewport: Size) -> Rect {
         let tb = Self::taskbar_rect(viewport);
         Rect::new(tb.x + 8, tb.y + 6, 108, tb.height.saturating_sub(12))
@@ -728,22 +736,33 @@ impl AppHandler for OxideOsApp {
                 self.efficiency.frames_skipped_minimized += 1;
                 return;
             }
-            let tip_changed = self.tooltips.tick(elapsed_ms);
-            let mut needs_redraw = clock_changed || tip_changed;
+            // Tooltip transitions can expose pixels anywhere, so keep them full-frame.
+            let mut needs_full_redraw = self.tooltips.tick(elapsed_ms);
+            let mut damage = clock_changed.then(|| {
+                let (clock, date) = Self::clock_rects(viewport);
+                clock.union(date)
+            });
 
-            // Only tick visual progress animation if Widget Lab is ACTUALLY visible (not occluded!).
+            // Tick this animation exactly once and only when its tab can be seen.
             if self.widget_lab.tabs.active == 0
                 && self.is_window_actually_visible(WIN_WIDGET_LAB, workspace)
             {
-                self.widget_lab.progress_indet.advance_animation(elapsed_ms);
-                needs_redraw = true;
+                let progress = &mut self.widget_lab.progress_indet;
+                let old_phase = progress.phase;
+                progress.advance_animation(elapsed_ms);
+                if progress.phase != old_phase {
+                    if progress.bounds.is_empty() {
+                        needs_full_redraw = true;
+                    } else if let Some(bounds) = progress.bounds.intersect(workspace) {
+                        damage = Some(damage.map_or(bounds, |rect| rect.union(bounds)));
+                    }
+                }
             }
 
-            // Refresh Resource Monitor once per second ONLY while it is actually visible.
-            if self.is_window_actually_visible(WIN_DIAGNOSTICS, workspace)
-                && self.diagnostics_app.maybe_periodic_refresh(elapsed_ms)
-            {
-                needs_redraw = true;
+            // Diagnostics displays live render counters, even between metric refreshes.
+            let diagnostics_visible = self.is_window_actually_visible(WIN_DIAGNOSTICS, workspace);
+            if diagnostics_visible && self.diagnostics_app.maybe_periodic_refresh(elapsed_ms) {
+                needs_full_redraw = true;
             }
 
             let mut ctx = WidgetContext::new(&self.theme, &mut self.focus)
@@ -754,7 +773,7 @@ impl AppHandler for OxideOsApp {
                     let r = self
                         .text_editor
                         .handle_event(event, w.client_rect(), &mut ctx, true);
-                    needs_redraw |= r.redraw;
+                    needs_full_redraw |= r.redraw;
                 }
             }
             if let Some(w) = self.wm.get(WIN_WIDGET_LAB) {
@@ -762,11 +781,13 @@ impl AppHandler for OxideOsApp {
                     let r = self
                         .widget_lab
                         .handle_event(event, w.client_rect(), &mut ctx);
-                    needs_redraw |= r.redraw;
+                    needs_full_redraw |= r.redraw;
                 }
             }
-            if needs_redraw {
+            if needs_full_redraw || (diagnostics_visible && damage.is_some()) {
                 control.request_redraw();
+            } else if let Some(rect) = damage {
+                control.request_redraw_rect(rect);
             } else {
                 self.efficiency.frames_skipped_unchanged += 1;
             }
@@ -1351,7 +1372,10 @@ impl AppHandler for OxideOsApp {
         }
         let viewport = control.window_size();
         let workspace = Self::workspace_rect(viewport);
-        self.update_clock(control.local_time());
+        // A partial frame may not cover the clock. Timer events already update its state.
+        if renderer.current_clip() == renderer.framebuffer().bounds() {
+            self.update_clock(control.local_time());
+        }
         self.rendered_frames += 1;
 
         // Compute conservative visibility and occlusion culling BEFORE painting anything!
@@ -1641,8 +1665,7 @@ impl OxideOsApp {
             .set_bounds(Rect::new(tb.right_i32() - 186, tb.y + 8, 56, 28));
         self.theme_btn.render(renderer, &self.theme, false);
 
-        let clock_r = Rect::new(tb.right_i32() - 122, tb.y + 3, 114, 20);
-        let date_r = Rect::new(tb.right_i32() - 122, tb.y + 22, 114, 18);
+        let (clock_r, date_r) = Self::clock_rects(viewport);
         renderer.draw_text_in_rect(
             clock_r,
             &self.last_clock_text,
@@ -1786,6 +1809,148 @@ impl OxideOsApp {
                 self.theme.font_small().with_bold(true),
                 tc,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct TrackedDesktop {
+        app: OxideOsApp,
+        last_clip: Rect,
+    }
+
+    impl AppHandler for TrackedDesktop {
+        fn on_event(&mut self, event: &Event, control: &mut AppControl<'_>) {
+            self.app.on_event(event, control);
+        }
+
+        fn on_render(&mut self, renderer: &mut Renderer<'_>, control: &mut AppControl<'_>) {
+            self.last_clip = renderer.current_clip();
+            self.app.on_render(renderer, control);
+        }
+    }
+
+    fn desktop(size: Size, show_progress: bool) -> (HeadlessBackend, TrackedDesktop) {
+        let assets = OxideAssets::load_or_create().expect("load demo assets");
+        let mut app = OxideOsApp::new(assets, None, false);
+        app.wm.get_mut(WIN_WIDGET_LAB).unwrap().open = show_progress;
+        let mut app = TrackedDesktop {
+            app,
+            last_clip: Rect::ZERO,
+        };
+        let mut backend = HeadlessBackend::new(size.width, size.height).unwrap();
+        backend.services.fixed_time = Some(LocalTime {
+            year: 2026,
+            month: 12,
+            day: 2,
+            hour: 23,
+            minute: 59,
+            second: 59,
+        });
+        assert!(backend.render_if_dirty(&mut app));
+        (backend, app)
+    }
+
+    fn compare_damage(size: Size, show_progress: bool) {
+        let (mut partial, mut app) = desktop(size, show_progress);
+        let (mut full, mut reference) = desktop(size, show_progress);
+        let before = partial.framebuffer.as_argb_slice().to_vec();
+        let event = Event::Tick { elapsed_ms: 400 };
+        let expected = if show_progress {
+            app.app.widget_lab.progress_indet.bounds
+        } else {
+            for backend in [&mut partial, &mut full] {
+                let time = backend.services.fixed_time.as_mut().unwrap();
+                (time.day, time.hour, time.minute, time.second) = (3, 0, 0, 0);
+            }
+            let (clock, date) = OxideOsApp::clock_rects(size);
+            clock.union(date)
+        };
+        assert!(!expected.is_empty());
+        // Push the same event through both backends, but force the reference to redraw all pixels.
+        full.dirty = true;
+        partial.dispatch(&mut app, &event);
+        full.dispatch(&mut reference, &event);
+        assert!(partial.render_if_dirty(&mut app));
+        assert!(full.render_if_dirty(&mut reference));
+        assert_eq!(app.last_clip, expected);
+        assert_eq!(reference.last_clip, full.framebuffer.bounds());
+        let after = partial.framebuffer.as_argb_slice();
+        assert_ne!(before, after);
+        assert!(
+            after == full.framebuffer.as_argb_slice(),
+            "partial frame diverged from full frame"
+        );
+        for (i, (&a, &b)) in before.iter().zip(after).enumerate() {
+            if a != b {
+                let pt = Point::new(
+                    (i as u32 % size.width) as i32,
+                    (i as u32 / size.width) as i32,
+                );
+                assert!(
+                    expected.contains_point(pt),
+                    "pixel changed outside the requested damage: {pt:?}"
+                );
+            }
+        }
+        partial.dispatch(&mut app, &event);
+        assert!(
+            !partial.render_if_dirty(&mut app),
+            "unchanged timer must not repaint"
+        );
+    }
+
+    #[test]
+    fn clock_and_progress_damage_match_full_redraws() {
+        for show_progress in [false, true] {
+            compare_damage(Size::new(1280, 760), show_progress);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release-mode timing; depends on the host machine"]
+    fn measure_timer_redraws_at_1080p_and_4k() {
+        for size in [Size::new(1920, 1080), Size::new(3840, 2160)] {
+            for show_progress in [false, true] {
+                compare_damage(size, show_progress);
+                let mut timing = [Duration::ZERO; 2];
+                let mut drawn_area = 0;
+                for (i, force_full) in [false, true].into_iter().enumerate() {
+                    let (mut backend, mut app) = desktop(size, show_progress);
+                    for frame in 1..=16 {
+                        if !show_progress {
+                            backend.services.fixed_time.as_mut().unwrap().second = frame as u8;
+                        }
+                        backend.dirty = force_full;
+                        backend.dispatch(
+                            &mut app,
+                            &Event::Tick {
+                                elapsed_ms: frame * 201,
+                            },
+                        );
+                        let start = Instant::now();
+                        assert!(backend.render_if_dirty(&mut app));
+                        timing[i] += start.elapsed();
+                        if !force_full {
+                            drawn_area = app.last_clip.width * app.last_clip.height;
+                        }
+                    }
+                }
+                println!(
+                    "{}x{} {}: clip {} / {} px; partial {:.3} ms vs full {:.3} ms per frame",
+                    size.width,
+                    size.height,
+                    if show_progress { "progress" } else { "clock" },
+                    drawn_area,
+                    size.width * size.height,
+                    timing[0].as_secs_f64() * 1000.0 / 16.0,
+                    timing[1].as_secs_f64() * 1000.0 / 16.0,
+                );
+            }
         }
     }
 }

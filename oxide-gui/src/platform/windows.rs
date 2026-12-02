@@ -678,6 +678,7 @@ struct WindowState<'a> {
     handler: &'a mut dyn AppHandler,
     framebuffer: Framebuffer,
     dirty: bool,
+    pending_damage: Option<Rect>,
     minimized: bool,
     visible: bool,
     event_queue: BoundedEventQueue,
@@ -770,6 +771,7 @@ impl PlatformBackend for WindowsBackend {
             handler,
             framebuffer,
             dirty: true,
+            pending_damage: None,
             minimized: false,
             visible: true,
             event_queue: BoundedEventQueue::new(1024),
@@ -885,6 +887,8 @@ fn dispatch_event_to_state(state: &mut WindowState<'_>, event: &Event) -> bool {
         }
 
         if control.redraw_requested() && !state.minimized && state.visible {
+            state.pending_damage =
+                super::merge_damage(state.dirty, state.pending_damage, control.dirty_rect());
             state.dirty = true;
             let dirty_win = control.dirty_rect().map(|r| RECT {
                 left: r.x,
@@ -940,10 +944,17 @@ fn paint_state(state: &mut WindowState<'_>) -> bool {
             AppControl::new(size, state.cursor, &mut services).with_minimized(state.minimized);
         {
             let mut renderer = crate::renderer::Renderer::new(&mut state.framebuffer);
-            state.handler.on_render(&mut renderer, &mut control);
+            if let Some(damage) = state.pending_damage {
+                renderer.with_clip(damage, |renderer| {
+                    state.handler.on_render(renderer, &mut control)
+                });
+            } else {
+                state.handler.on_render(&mut renderer, &mut control);
+            }
         }
         state.cursor = control.cursor();
         state.dirty = control.redraw_requested();
+        state.pending_damage = control.dirty_rect();
         rendered_dirty = state.framebuffer.dirty_region().rect();
         state.framebuffer.clear_dirty();
         if let Some(title) = control.take_new_title() {
@@ -1053,7 +1064,17 @@ fn paint_state(state: &mut WindowState<'_>) -> bool {
     if !should_destroy && state.dirty && !state.minimized && state.visible {
         // SAFETY: Schedules follow-up paint if app requested continuous redraw.
         unsafe {
-            InvalidateRect(state.hwnd, ptr::null(), 0);
+            if let Some(r) = state.pending_damage {
+                let rc = RECT {
+                    left: r.x,
+                    top: r.y,
+                    right: r.right_i32(),
+                    bottom: r.bottom_i32(),
+                };
+                InvalidateRect(state.hwnd, &rc, 0);
+            } else {
+                InvalidateRect(state.hwnd, ptr::null(), 0);
+            }
         }
     }
     should_destroy
@@ -1182,6 +1203,7 @@ unsafe extern "system" fn wnd_proc(
                     should_destroy = dispatch_event_to_state(&mut state, &event);
                     if !should_destroy && state.visible && !state.minimized {
                         state.dirty = true;
+                        state.pending_damage = None;
                         state.framebuffer.mark_all_dirty();
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
@@ -1220,6 +1242,7 @@ unsafe extern "system" fn wnd_proc(
                             };
                             if state.framebuffer.resize(w, h).is_ok() {
                                 state.dirty = true;
+                                state.pending_damage = None;
                                 let event = Event::Resize {
                                     size: Size::new(w, h),
                                 };
@@ -1230,6 +1253,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                         } else if was_min {
                             state.dirty = true;
+                            state.pending_damage = None;
                             state.framebuffer.mark_all_dirty();
                             InvalidateRect(hwnd, ptr::null(), 0);
                         }

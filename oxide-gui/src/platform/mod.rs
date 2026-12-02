@@ -131,6 +131,8 @@ impl<'a> AppControl<'a> {
     }
 
     /// Requests a partial redraw of `rect` (merged with any previously requested dirty region).
+    /// Include both old and new bounds, including shadows and other effects, when content moves.
+    /// The render callback must redraw the complete scene within the supplied renderer clip.
     #[inline]
     pub fn request_redraw_rect(&mut self, rect: Rect) {
         if rect.is_empty() {
@@ -215,6 +217,9 @@ pub trait AppHandler {
     fn on_event(&mut self, event: &Event, control: &mut AppControl<'_>);
 
     /// Renders the application's UI into the framebuffer.
+    ///
+    /// The renderer may be clipped to a requested damage region. Redraw all layers
+    /// intersecting that clip in order and preserve the backend's clip stack.
     fn on_render(&mut self, renderer: &mut Renderer<'_>, control: &mut AppControl<'_>);
 }
 
@@ -308,6 +313,17 @@ impl PlatformServices for HeadlessServices {
     }
 }
 
+// None means a full redraw whenever dirty is true.
+pub(crate) fn merge_damage(dirty: bool, pending: Option<Rect>, next: Option<Rect>) -> Option<Rect> {
+    if !dirty {
+        return next;
+    }
+    match (pending, next) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        _ => None,
+    }
+}
+
 /// Deterministic, zero-unsafe offscreen backend for automated GUI testing and benchmarking.
 pub struct HeadlessBackend {
     pub framebuffer: Framebuffer,
@@ -315,6 +331,7 @@ pub struct HeadlessBackend {
     pub cursor: CursorIcon,
     pub title: String,
     pub dirty: bool,
+    pending_damage: Option<Rect>,
     pub minimized: bool,
     pub exit_requested: bool,
     pub render_count: usize,
@@ -329,6 +346,7 @@ impl HeadlessBackend {
             cursor: CursorIcon::Default,
             title: String::from("Headless"),
             dirty: true,
+            pending_damage: None,
             minimized: false,
             exit_requested: false,
             render_count: 0,
@@ -341,6 +359,7 @@ impl HeadlessBackend {
         if let Event::Resize { size } = *event {
             if self.framebuffer.resize(size.width, size.height).is_ok() {
                 self.dirty = true;
+                self.pending_damage = None;
             }
         } else if let Event::VisibilityChanged { visible, minimized } = *event {
             let was_hidden = self.minimized;
@@ -348,6 +367,7 @@ impl HeadlessBackend {
             if was_hidden && !self.minimized {
                 self.dirty = true;
                 self.framebuffer.mark_all_dirty();
+                self.pending_damage = None;
             }
         }
         let size = Size::new(self.framebuffer.width(), self.framebuffer.height());
@@ -355,6 +375,8 @@ impl HeadlessBackend {
             AppControl::new(size, self.cursor, &mut self.services).with_minimized(self.minimized);
         handler.on_event(event, &mut control);
         if control.redraw_requested() {
+            self.pending_damage =
+                merge_damage(self.dirty, self.pending_damage, control.dirty_rect());
             self.dirty = true;
         }
         if control.exit_requested() {
@@ -383,9 +405,14 @@ impl HeadlessBackend {
             AppControl::new(size, self.cursor, &mut self.services).with_minimized(self.minimized);
         {
             let mut renderer = Renderer::new(&mut self.framebuffer);
-            handler.on_render(&mut renderer, &mut control);
+            if let Some(damage) = self.pending_damage {
+                renderer.with_clip(damage, |renderer| handler.on_render(renderer, &mut control));
+            } else {
+                handler.on_render(&mut renderer, &mut control);
+            }
         }
         self.dirty = control.redraw_requested();
+        self.pending_damage = control.dirty_rect();
         if control.exit_requested() {
             self.exit_requested = true;
         }

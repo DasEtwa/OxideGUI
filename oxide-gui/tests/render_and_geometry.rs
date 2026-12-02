@@ -367,3 +367,54 @@ fn extreme_bounds_overflow_and_nan_safety() {
         Color::BLACK,
     );
 }
+
+#[test]
+fn partial_redraw_recomposes_only_combined_damage_and_preserves_followup() {
+    struct App {
+        color: Color,
+        followup: bool,
+        clips: Vec<Rect>,
+    }
+    impl AppHandler for App {
+        fn on_event(&mut self, event: &Event, control: &mut AppControl<'_>) {
+            if let Event::Tick { elapsed_ms } = event {
+                match elapsed_ms {
+                    1 => control.request_redraw_rect(Rect::new(1, 1, 2, 2)),
+                    2 => control.request_redraw_rect(Rect::new(5, 1, 2, 2)),
+                    3 => control.request_redraw(),
+                    _ => {}
+                }
+            }
+        }
+        fn on_render(&mut self, renderer: &mut Renderer<'_>, control: &mut AppControl<'_>) {
+            self.clips.push(renderer.current_clip());
+            renderer.clear(self.color);
+            if self.followup {
+                self.followup = false;
+                control.request_redraw_rect(Rect::new(8, 8, 1, 1));
+            }
+        }
+    }
+    let mut app = App {
+        color: Color::BLUE,
+        followup: false,
+        clips: vec![],
+    };
+    let mut backend = HeadlessBackend::new(10, 10).unwrap();
+    assert!(backend.render_if_dirty(&mut app));
+    app.color = Color::WHITE;
+    backend.dispatch(&mut app, &Event::Tick { elapsed_ms: 1 });
+    backend.dispatch(&mut app, &Event::Tick { elapsed_ms: 2 });
+    app.followup = true;
+    assert!(backend.render_if_dirty(&mut app));
+    assert_eq!(app.clips[1], Rect::new(1, 1, 6, 2));
+    assert_eq!(backend.framebuffer.get_pixel(1, 1), Some(Color::WHITE));
+    assert_eq!(backend.framebuffer.get_pixel(0, 0), Some(Color::BLUE));
+    assert!(backend.render_if_dirty(&mut app));
+    assert_eq!(app.clips[2], Rect::new(8, 8, 1, 1));
+    assert!(!backend.render_if_dirty(&mut app));
+    backend.dispatch(&mut app, &Event::Tick { elapsed_ms: 1 });
+    backend.dispatch(&mut app, &Event::Tick { elapsed_ms: 3 });
+    assert!(backend.render_if_dirty(&mut app));
+    assert_eq!(app.clips[3], Rect::new(0, 0, 10, 10));
+}

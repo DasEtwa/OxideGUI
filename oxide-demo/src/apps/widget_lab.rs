@@ -497,9 +497,6 @@ impl WidgetLabApp {
         self.layout(client);
         let mut out = EventOutcome::IGNORED;
 
-        // Indeterminate progress animation ticks.
-        out.merge(self.progress_indet.handle_event(event, ctx));
-
         // Tab bar
         out.merge(self.tabs.handle_event(event, ctx));
         if let Some(idx) = self.tabs.take_changed() {
