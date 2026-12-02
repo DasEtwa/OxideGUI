@@ -103,6 +103,28 @@ pub struct ShadowStyle {
     pub cutout_interior: bool,
 }
 
+impl ShadowStyle {
+    fn blur_and_spread(self) -> (f32, f32) {
+        let blur = if self.blur.is_finite() {
+            self.blur.max(1.0)
+        } else {
+            1.0
+        };
+        let spread = if self.spread.is_finite() {
+            self.spread
+        } else {
+            0.0
+        };
+        (blur, spread)
+    }
+
+    pub(crate) fn paint_bounds(self, rect: Rect) -> Rect {
+        let (blur, spread) = self.blur_and_spread();
+        let pad = ((blur + spread.max(0.0)).ceil() as i32).saturating_add(1);
+        rect.translate(self.offset_x, self.offset_y).inflate(pad)
+    }
+}
+
 impl Default for ShadowStyle {
     fn default() -> Self {
         Self {
@@ -934,19 +956,9 @@ impl<'a> Renderer<'a> {
         if rect.is_empty() || shadow.color.a == 0 || self.opacity <= 0.0 {
             return;
         }
-        let blur = if shadow.blur.is_finite() {
-            shadow.blur.max(1.0)
-        } else {
-            1.0
-        };
-        let spread = if shadow.spread.is_finite() {
-            shadow.spread
-        } else {
-            0.0
-        };
-        let pad = ((blur + spread.max(0.0)).ceil() as i32).saturating_add(1);
+        let (blur, spread) = shadow.blur_and_spread();
         let shifted = rect.translate(shadow.offset_x, shadow.offset_y);
-        let outer = shifted.inflate(pad);
+        let outer = shadow.paint_bounds(rect);
         let Some(clipped) = outer.intersect(self.fb.current_clip()) else {
             return;
         };

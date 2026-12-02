@@ -416,6 +416,30 @@ impl InternalWindow {
         }
     }
 
+    fn shadow_style(&self, theme: &Theme, active: bool) -> Option<ShadowStyle> {
+        (theme.enable_shadows && !self.maximized).then(|| ShadowStyle {
+            offset_x: 0,
+            offset_y: if active { 10 } else { 6 },
+            blur: if active { 24.0 } else { 14.0 },
+            spread: 0.0,
+            color: if active {
+                theme.shadow_color
+            } else {
+                theme.shadow_color.mul_alpha(0.65)
+            },
+            cutout_interior: true,
+        })
+    }
+
+    /// Conservative visual bounds of the frame and its shadow, before any workspace clip.
+    pub fn paint_bounds(&self, theme: &Theme, active: bool) -> Rect {
+        self.shadow_style(theme, active)
+            .filter(|shadow| shadow.color.a != 0)
+            .map_or(self.rect, |shadow| {
+                self.rect.union(shadow.paint_bounds(self.rect))
+            })
+    }
+
     /// Renders window drop shadow, frame, title bar, and calls `draw_body` clipped to `client_rect()`.
     pub fn render_with<F>(
         &self,
@@ -434,23 +458,8 @@ impl InternalWindow {
         } else {
             theme.border_radius + 2.0
         };
-        if theme.enable_shadows && !self.maximized {
-            renderer.draw_shadow(
-                self.rect,
-                radius,
-                ShadowStyle {
-                    offset_x: 0,
-                    offset_y: if active { 10 } else { 6 },
-                    blur: if active { 24.0 } else { 14.0 },
-                    spread: 0.0,
-                    color: if active {
-                        theme.shadow_color
-                    } else {
-                        theme.shadow_color.mul_alpha(0.65)
-                    },
-                    cutout_interior: true,
-                },
-            );
+        if let Some(shadow) = self.shadow_style(theme, active) {
+            renderer.draw_shadow(self.rect, radius, shadow);
         }
 
         // Main window body background

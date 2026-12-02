@@ -517,7 +517,7 @@ impl OxideOsApp {
         );
     }
 
-    fn request_hover_redraw(
+    fn request_desktop_damage(
         &self,
         control: &mut AppControl<'_>,
         old: Option<Rect>,
@@ -549,7 +549,7 @@ impl OxideOsApp {
             let previous = self.hovered_shortcut.and_then(|i| rects.get(i)).copied();
             let next = hit.and_then(|i| rects.get(i)).copied();
             self.hovered_shortcut = hit;
-            self.request_hover_redraw(control, previous, next);
+            self.request_desktop_damage(control, previous, next);
         }
     }
 
@@ -664,6 +664,15 @@ impl OxideOsApp {
             }
         }
         Some(scaled)
+    }
+
+    fn paint_wallpaper(&mut self, renderer: &mut Renderer<'_>, viewport: Size) {
+        if let Some(wallpaper) = self.get_or_build_scaled_wallpaper(viewport.width, viewport.height)
+        {
+            renderer.draw_image_at(&wallpaper, Point::ZERO);
+        } else {
+            renderer.clear(self.theme.background);
+        }
     }
 
     fn is_window_actually_visible(&self, id: &str, workspace: Rect) -> bool {
@@ -1042,7 +1051,7 @@ impl AppHandler for OxideOsApp {
                 let s_hov = start_btn.contains_point(pos);
                 if s_hov != self.start_btn_hovered {
                     self.start_btn_hovered = s_hov;
-                    self.request_hover_redraw(control, Some(start_btn), None);
+                    self.request_desktop_damage(control, Some(start_btn), None);
                 }
                 if s_hov {
                     cursor_hint = CursorIcon::Pointer;
@@ -1060,7 +1069,7 @@ impl AppHandler for OxideOsApp {
                         .map(|(_, r)| *r);
                     let next = t_hov.and_then(|i| task_btns.get(i)).map(|(_, r)| *r);
                     self.hovered_task_btn = t_hov;
-                    self.request_hover_redraw(control, previous, next);
+                    self.request_desktop_damage(control, previous, next);
                 }
                 if t_hov.is_some() {
                     cursor_hint = CursorIcon::Pointer;
@@ -1115,12 +1124,50 @@ impl AppHandler for OxideOsApp {
 
         // 7. Internal Windows (active drag/resize first, then hit-test front-to-back)
         if let Some(interacting_id) = self.wm.interacting_id() {
+            let can_clip_move = matches!(event, Event::MouseMove { .. })
+                && !self.start_menu_open
+                && !self.context_menu.open
+                && !self.tooltips.is_visible()
+                && !self.settings_app.wallpaper_dropdown.open
+                && !self.image_viewer.preset_dropdown.open
+                && !self.widget_lab.dropdown.open;
+            let before = can_clip_move.then(|| {
+                self.wm
+                    .compute_visibility(workspace, self.theme.border_radius)
+            });
+            let active = self.wm.active_id() == Some(interacting_id.as_str());
             if let Some(w) = self.wm.get_mut(&interacting_id) {
-                let (res, _) = w.handle_chrome_event(event, workspace);
+                let old_rect = w.rect;
+                let old_paint = w.paint_bounds(&self.theme, active);
+                let (res, action) = w.handle_chrome_event(event, workspace);
+                let new_paint = w.paint_bounds(&self.theme, active);
+                let moved = w.rect != old_rect;
                 if let Some(c) = res.cursor {
                     control.set_cursor(c);
                 }
-                if res.redraw || res.consumed {
+                if let (WindowAction::Moved, Some(before)) = (action, before) {
+                    if !moved {
+                        return;
+                    }
+                    let after = self
+                        .wm
+                        .compute_visibility(workspace, self.theme.border_radius);
+                    // A change in the clipping of another window may also change its shadow.
+                    let other_clip_changed = self
+                        .wm
+                        .windows()
+                        .iter()
+                        .zip(before.surfaces.iter().zip(&after.surfaces))
+                        .any(|(window, (old, new))| {
+                            window.id != interacting_id && old.state != new.state
+                        });
+                    if before.background_occluded != after.background_occluded || other_clip_changed
+                    {
+                        control.request_redraw();
+                    } else if let Some(damage) = old_paint.union(new_paint).intersect(workspace) {
+                        self.request_desktop_damage(control, Some(damage), None);
+                    }
+                } else if res.redraw || res.consumed {
                     control.request_redraw();
                 }
                 return;
@@ -1437,14 +1484,13 @@ impl AppHandler for OxideOsApp {
         // 1 & 2. Desktop Wallpaper + Shortcuts — skipped completely when fully occluded by an opaque maximized window!
         if vis.background_occluded {
             self.efficiency.background_skips_total += 1;
+            // Windows cover only the workspace. Rebuild the wallpaper behind the
+            // translucent taskbar rather than blending into the previous frame.
+            renderer.with_clip(Self::taskbar_rect(viewport), |r| {
+                self.paint_wallpaper(r, viewport)
+            });
         } else {
-            if let Some(scaled_wp) =
-                self.get_or_build_scaled_wallpaper(viewport.width, viewport.height)
-            {
-                renderer.draw_image_at(&scaled_wp, Point::ZERO);
-            } else {
-                renderer.clear(self.theme.background);
-            }
+            self.paint_wallpaper(renderer, viewport);
 
             if self.settings.show_desktop_icons {
                 let rects = self.shortcut_rects(workspace);
@@ -2019,6 +2065,104 @@ mod damage_tests {
             &mut reference,
         );
         assert!(!app.app.tooltips.is_visible());
+    }
+
+    #[test]
+    fn drag_damage_clears_shadows_and_falls_back_when_occlusion_changes() {
+        let size = Size::new(1920, 1080);
+        let workspace = OxideOsApp::workspace_rect(size);
+        for overlap in [false, true] {
+            let (mut partial, mut app) = desktop(size, overlap);
+            let (mut full, mut reference) = desktop(size, overlap);
+            let old = app.app.wm.get(WIN_CALCULATOR).unwrap().rect;
+            let grip = Point::new(old.x + 65, old.y + 16);
+            let down = Event::MouseDown {
+                pos: grip,
+                button: MouseButton::Left,
+                clicks: 1,
+                modifiers: Modifiers::default(),
+            };
+            for (backend, desktop) in [(&mut partial, &mut app), (&mut full, &mut reference)] {
+                backend.dispatch(desktop, &down);
+                assert!(backend.render_if_dirty(desktop));
+            }
+            assert_eq!(app.app.wm.interacting_id().as_deref(), Some(WIN_CALCULATOR));
+            let old_paint = app
+                .app
+                .wm
+                .get(WIN_CALCULATOR)
+                .unwrap()
+                .paint_bounds(&app.app.theme, true);
+            assert_ne!(old, old_paint, "test must exercise shadow cleanup");
+            let drag = Event::MouseMove {
+                pos: Point::new(grip.x + if overlap { -175 } else { 190 }, grip.y + 36),
+                modifiers: Modifiers::default(),
+            };
+            full.dirty = true;
+            partial.dispatch(&mut app, &drag);
+            full.dispatch(&mut reference, &drag);
+            assert!(partial.render_if_dirty(&mut app));
+            assert!(full.render_if_dirty(&mut reference));
+            let new_paint = app
+                .app
+                .wm
+                .get(WIN_CALCULATOR)
+                .unwrap()
+                .paint_bounds(&app.app.theme, true);
+            assert_ne!(old_paint, new_paint);
+            let expected = if overlap {
+                partial.framebuffer.bounds()
+            } else {
+                old_paint.union(new_paint).intersect(workspace).unwrap()
+            };
+            assert_eq!(app.last_clip, expected);
+            assert!(
+                partial.framebuffer.as_argb_slice() == full.framebuffer.as_argb_slice(),
+                "drag diverged from a full redraw (overlap={overlap})"
+            );
+            partial.dispatch(&mut app, &drag);
+            assert!(
+                !partial.render_if_dirty(&mut app),
+                "stationary pointer must not repaint"
+            );
+        }
+    }
+
+    #[test]
+    fn maximized_desktop_keeps_the_translucent_taskbar_reproducible() {
+        let size = Size::new(1280, 760);
+        let workspace = OxideOsApp::workspace_rect(size);
+        let (mut partial, mut app) = desktop(size, false);
+        let (mut full, mut reference) = desktop(size, false);
+        for (backend, desktop) in [(&mut partial, &mut app), (&mut full, &mut reference)] {
+            desktop
+                .app
+                .wm
+                .get_mut(WIN_CALCULATOR)
+                .unwrap()
+                .toggle_maximize(workspace);
+            assert!(
+                desktop
+                    .app
+                    .wm
+                    .compute_visibility(workspace, desktop.app.theme.border_radius)
+                    .background_occluded
+            );
+            backend.dirty = true;
+            assert!(backend.render_if_dirty(desktop));
+            backend.services.fixed_time.as_mut().unwrap().second = 58;
+        }
+        let tick = Event::Tick { elapsed_ms: 200 };
+        full.dirty = true;
+        partial.dispatch(&mut app, &tick);
+        full.dispatch(&mut reference, &tick);
+        assert!(partial.render_if_dirty(&mut app));
+        assert!(full.render_if_dirty(&mut reference));
+        assert_ne!(app.last_clip, partial.framebuffer.bounds());
+        assert!(
+            partial.framebuffer.as_argb_slice() == full.framebuffer.as_argb_slice(),
+            "clock damage changed the translucent taskbar underlay"
+        );
     }
 
     #[test]
