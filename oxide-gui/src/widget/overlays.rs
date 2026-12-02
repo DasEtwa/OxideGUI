@@ -428,6 +428,7 @@ impl TooltipManager {
         self.last_elapsed_ms = elapsed_ms;
         match request {
             Some(req) => {
+                let was_visible = self.visible;
                 if self.active_widget != Some(req.widget_id) {
                     self.active_widget = Some(req.widget_id);
                     self.hover_start_ms = elapsed_ms;
@@ -435,7 +436,8 @@ impl TooltipManager {
                 }
                 self.anchor = req.anchor;
                 self.text = req.text;
-                self.visible
+                // Switching targets can hide an already-painted tooltip until the new delay expires.
+                was_visible || self.visible
             }
             None => {
                 let was = self.visible;

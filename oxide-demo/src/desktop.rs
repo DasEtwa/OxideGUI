@@ -517,6 +517,42 @@ impl OxideOsApp {
         );
     }
 
+    fn request_hover_redraw(
+        &self,
+        control: &mut AppControl<'_>,
+        old: Option<Rect>,
+        new: Option<Rect>,
+    ) {
+        let damage = match (old, new) {
+            (Some(old), Some(new)) => old.union(new),
+            (Some(rect), None) | (None, Some(rect)) => rect,
+            (None, None) => return,
+        };
+        // Its live render counters otherwise become stale on a partial frame.
+        if self.is_window_actually_visible(
+            WIN_DIAGNOSTICS,
+            Self::workspace_rect(control.window_size()),
+        ) {
+            control.request_redraw();
+        } else {
+            control.request_redraw_rect(damage);
+        }
+    }
+
+    fn set_shortcut_hover(
+        &mut self,
+        hit: Option<usize>,
+        rects: &[Rect],
+        control: &mut AppControl<'_>,
+    ) {
+        if self.hovered_shortcut != hit {
+            let previous = self.hovered_shortcut.and_then(|i| rects.get(i)).copied();
+            let next = hit.and_then(|i| rects.get(i)).copied();
+            self.hovered_shortcut = hit;
+            self.request_hover_redraw(control, previous, next);
+        }
+    }
+
     fn update_clock(&mut self, time: LocalTime) -> bool {
         let clock = if self.settings.clock_24h {
             format!("{:02}:{:02}:{:02}", time.hour, time.minute, time.second)
@@ -1006,7 +1042,7 @@ impl AppHandler for OxideOsApp {
                 let s_hov = start_btn.contains_point(pos);
                 if s_hov != self.start_btn_hovered {
                     self.start_btn_hovered = s_hov;
-                    redraw = true;
+                    self.request_hover_redraw(control, Some(start_btn), None);
                 }
                 if s_hov {
                     cursor_hint = CursorIcon::Pointer;
@@ -1018,8 +1054,13 @@ impl AppHandler for OxideOsApp {
                 }
                 let t_hov = task_btns.iter().position(|(_, r)| r.contains_point(pos));
                 if t_hov != self.hovered_task_btn {
+                    let previous = self
+                        .hovered_task_btn
+                        .and_then(|i| task_btns.get(i))
+                        .map(|(_, r)| *r);
+                    let next = t_hov.and_then(|i| task_btns.get(i)).map(|(_, r)| *r);
                     self.hovered_task_btn = t_hov;
-                    redraw = true;
+                    self.request_hover_redraw(control, previous, next);
                 }
                 if t_hov.is_some() {
                     cursor_hint = CursorIcon::Pointer;
@@ -1100,6 +1141,10 @@ impl AppHandler for OxideOsApp {
         };
 
         if let Some(win_id) = target_window {
+            if matches!(event, Event::MouseMove { .. }) && self.hovered_shortcut.is_some() {
+                let rects = self.shortcut_rects(workspace);
+                self.set_shortcut_hover(None, &rects, control);
+            }
             let is_mouse_down = matches!(event, Event::MouseDown { .. });
             if is_mouse_down {
                 self.selected_shortcut = None;
@@ -1296,10 +1341,7 @@ impl AppHandler for OxideOsApp {
             Event::MouseMove { pos, .. } => {
                 if self.settings.show_desktop_icons {
                     let hit = shortcut_rects.iter().position(|r| r.contains_point(pos));
-                    if hit != self.hovered_shortcut {
-                        self.hovered_shortcut = hit;
-                        redraw = true;
-                    }
+                    self.set_shortcut_hover(hit, &shortcut_rects, control);
                     if let Some(idx) = hit {
                         cursor_hint = CursorIcon::Pointer;
                         hovered_tip = Some(TooltipRequest {
@@ -1909,6 +1951,74 @@ mod damage_tests {
         for show_progress in [false, true] {
             compare_damage(Size::new(1280, 760), show_progress);
         }
+    }
+
+    #[test]
+    fn hover_damage_recomposes_old_and_new_targets_and_erases_tooltips() {
+        let size = Size::new(1280, 760);
+        let (mut partial, mut app) = desktop(size, true);
+        let (mut full, mut reference) = desktop(size, true);
+        let shortcuts = app.app.shortcut_rects(OxideOsApp::workspace_rect(size));
+        let start = OxideOsApp::start_button_rect(size);
+        let task = app.app.taskbar_window_buttons(size)[0].1;
+        let center = |r: Rect| Point::new(r.x + (r.width / 2) as i32, r.y + (r.height / 2) as i32);
+        let frame = |event: Event,
+                     expected: Rect,
+                     partial: &mut HeadlessBackend,
+                     app: &mut TrackedDesktop,
+                     full: &mut HeadlessBackend,
+                     reference: &mut TrackedDesktop| {
+            full.dirty = true;
+            partial.dispatch(app, &event);
+            full.dispatch(reference, &event);
+            assert!(partial.render_if_dirty(app));
+            assert!(full.render_if_dirty(reference));
+            assert_eq!(app.last_clip, expected);
+            assert!(
+                partial.framebuffer.as_argb_slice() == full.framebuffer.as_argb_slice(),
+                "partial hover diverged after {event:?}"
+            );
+        };
+        let move_to = |r| Event::MouseMove {
+            pos: center(r),
+            modifiers: Modifiers::default(),
+        };
+
+        for (target, damage) in [
+            (shortcuts[0], shortcuts[0]),
+            (shortcuts[1], shortcuts[0].union(shortcuts[1])),
+            (start, shortcuts[1].union(start)),
+            (task, start.union(task)),
+            (shortcuts[0], task.union(shortcuts[0])),
+        ] {
+            frame(
+                move_to(target),
+                damage,
+                &mut partial,
+                &mut app,
+                &mut full,
+                &mut reference,
+            );
+        }
+        let bounds = partial.framebuffer.bounds();
+        frame(
+            Event::Tick { elapsed_ms: 1000 },
+            bounds,
+            &mut partial,
+            &mut app,
+            &mut full,
+            &mut reference,
+        );
+        assert!(app.app.tooltips.is_visible());
+        frame(
+            move_to(shortcuts[1]),
+            bounds,
+            &mut partial,
+            &mut app,
+            &mut full,
+            &mut reference,
+        );
+        assert!(!app.app.tooltips.is_visible());
     }
 
     #[test]
