@@ -136,6 +136,26 @@ impl Framebuffer {
     /// Automatically shrinks excess retained heap capacity when downsizing significantly
     /// (e.g., returning from 4K to 720p) to avoid pinning tens of MiB indefinitely.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), DimensionError> {
+        self.resize_inner(width, height, true)
+    }
+
+    /// Resizes without shrinking retained capacity. Use during a window-size animation to
+    /// avoid reallocating the pixel buffer at every intermediate frame, then call
+    /// [`Self::shrink_to_fit`] once the animation settles if the smaller size should release RAM.
+    pub fn resize_preserving_capacity(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DimensionError> {
+        self.resize_inner(width, height, false)
+    }
+
+    fn resize_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        shrink_excess: bool,
+    ) -> Result<(), DimensionError> {
         if self.width == width && self.height == height {
             return Ok(());
         }
@@ -147,7 +167,10 @@ impl Framebuffer {
             .capacity()
             .saturating_sub(count)
             .saturating_mul(std::mem::size_of::<u32>());
-        if self.pixels.capacity() > count.saturating_mul(2) && spare_bytes >= 1024 * 1024 {
+        if shrink_excess
+            && self.pixels.capacity() > count.saturating_mul(2)
+            && spare_bytes >= 1024 * 1024
+        {
             self.pixels.shrink_to(count);
         }
         self.lease

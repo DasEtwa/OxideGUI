@@ -26,6 +26,7 @@ OxideGUI explores how much of a graphical interface stack can be built using the
 | Image processing | Native PNG decoding and encoding, zlib/DEFLATE, transparency, Adam7 interlacing, nearest-neighbor and bilinear scaling |
 | Resolution | Up to 3840 × 2160 in landscape or 2160 × 3840 in portrait |
 | Widgets | Buttons, inputs, checkboxes, sliders, dropdowns, scrollbars, tabs, dialogs, tooltips, internal windows and more |
+| Expand/collapse | Reversible time-based bounds animation with configurable easing and lazy expanded-only state |
 | Layout | Flex, grid, absolute and nested layouts |
 | Appearance | Built-in font rendering, light/dark themes, custom accent colors and interface scaling |
 | Resources | Capacity-based allocation accounting, RAII resource leases, bounded pin-aware LRU caches and memory-pressure handling |
@@ -67,6 +68,31 @@ OxideOS is a demonstration application, **not an actual operating system**. It p
 - Resource Monitor
 
 The demo exercises internal windows, wallpapers, theme switching, input handling, asset caching and visibility-aware rendering without being part of the GUI library itself.
+
+## Expandable application windows
+
+`Expandable<T>` animates the existing native window between compact and expanded client sizes.
+Call `set_expanded_at` with `AppControl::elapsed_ms()` when the user toggles it, advance from
+`Event::Tick::elapsed_ms`, request the interpolated size with `request_window_resize`, and call
+`request_animation_ticks(is_animating())` so the backend uses a 16 ms timer only during motion.
+Changing direction mid-flight continues from current progress. The same controller also supports
+animating internal `Rect` bounds. Keep the app, editor buffers, focus manager and scroll positions
+alive so their state survives the resize.
+
+Use `Expandable<T>` to combine animation with optional expanded-only features, or use
+`ExpansionController` and `LazyContent<T>` separately. Create expanded content on first use, then
+choose whether collapse keeps it active, pauses it, or pauses and unloads it. Keep the document
+model, focus manager, and scroll positions in the application state outside unloadable view
+resources, preserving the user's current work when expanded tools are unloaded. The Windows
+backend applies native resize requests and reports the resulting dimensions through
+`Event::Resize`. A future Linux native backend can implement the same platform API; Linux GUI
+window creation is not implemented yet.
+
+Run the interactive Windows example with:
+
+```sh
+cargo run --target x86_64-pc-windows-gnu -p oxide-gui --example expandable_window
+```
 
 ## Getting started
 

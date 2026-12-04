@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::event::{CursorIcon, Event, LocalTime};
 use crate::framebuffer::Framebuffer;
-use crate::math::{DimensionError, Rect, Size};
+use crate::math::{validate_dimensions, DimensionError, Rect, Size};
 use crate::renderer::Renderer;
 use crate::resource::ProcessMetrics;
 
@@ -91,7 +91,10 @@ pub struct AppControl<'a> {
     exit_requested: bool,
     cursor: CursorIcon,
     new_title: Option<String>,
+    requested_window_size: Option<Size>,
+    requested_animation_ticks: Option<bool>,
     window_size: Size,
+    elapsed_ms: u64,
     window_minimized: bool,
     services: &'a mut dyn PlatformServices,
 }
@@ -100,6 +103,7 @@ impl<'a> AppControl<'a> {
     pub(crate) fn new(
         window_size: Size,
         cursor: CursorIcon,
+        elapsed_ms: u64,
         services: &'a mut dyn PlatformServices,
     ) -> Self {
         Self {
@@ -108,7 +112,10 @@ impl<'a> AppControl<'a> {
             exit_requested: false,
             cursor,
             new_title: None,
+            requested_window_size: None,
+            requested_animation_ticks: None,
             window_size,
+            elapsed_ms,
             window_minimized: false,
             services,
         }
@@ -170,9 +177,36 @@ impl<'a> AppControl<'a> {
         self.new_title = Some(title.into());
     }
 
+    /// Requests a new native client-area size for the existing application window.
+    ///
+    /// The platform applies this after the current event callback returns and reports the
+    /// resulting dimensions through `Event::Resize`. Requests are validated against the
+    /// framebuffer limits first. Configure `WindowConfig` minimum dimensions low enough to
+    /// allow the compact state.
+    pub fn request_window_resize(&mut self, size: Size) -> Result<(), DimensionError> {
+        validate_dimensions(size.width, size.height)?;
+        self.requested_window_size = Some(size);
+        Ok(())
+    }
+
+    /// Requests high-frequency platform ticks while an animation is active.
+    ///
+    /// Native backends temporarily use their animation cadence while enabled, then restore
+    /// `WindowConfig::tick_interval_ms` when disabled. This avoids keeping an idle application
+    /// on a busy animation timer.
+    pub fn request_animation_ticks(&mut self, active: bool) {
+        self.requested_animation_ticks = Some(active);
+    }
+
     #[inline]
     pub fn window_size(&self) -> Size {
         self.window_size
+    }
+
+    /// Monotonic milliseconds since this platform window started.
+    #[inline]
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms
     }
 
     #[inline]
@@ -208,6 +242,16 @@ impl<'a> AppControl<'a> {
     #[inline]
     pub(crate) fn take_new_title(&mut self) -> Option<String> {
         self.new_title.take()
+    }
+
+    #[inline]
+    pub(crate) fn take_requested_window_size(&mut self) -> Option<Size> {
+        self.requested_window_size.take()
+    }
+
+    #[inline]
+    pub(crate) fn take_requested_animation_ticks(&mut self) -> Option<bool> {
+        self.requested_animation_ticks.take()
     }
 }
 
@@ -336,6 +380,7 @@ pub struct HeadlessBackend {
     pub exit_requested: bool,
     pub render_count: usize,
     pub skipped_minimized_renders: usize,
+    start_instant: std::time::Instant,
 }
 
 impl HeadlessBackend {
@@ -351,6 +396,7 @@ impl HeadlessBackend {
             exit_requested: false,
             render_count: 0,
             skipped_minimized_renders: 0,
+            start_instant: std::time::Instant::now(),
         })
     }
 
@@ -371,9 +417,16 @@ impl HeadlessBackend {
             }
         }
         let size = Size::new(self.framebuffer.width(), self.framebuffer.height());
-        let mut control =
-            AppControl::new(size, self.cursor, &mut self.services).with_minimized(self.minimized);
+        let mut control = AppControl::new(
+            size,
+            self.cursor,
+            self.start_instant.elapsed().as_millis() as u64,
+            &mut self.services,
+        )
+        .with_minimized(self.minimized);
         handler.on_event(event, &mut control);
+        let requested_size = control.take_requested_window_size();
+        let _requested_animation_ticks = control.take_requested_animation_ticks();
         if control.redraw_requested() {
             self.pending_damage =
                 merge_damage(self.dirty, self.pending_damage, control.dirty_rect());
@@ -385,6 +438,33 @@ impl HeadlessBackend {
         self.cursor = control.cursor();
         if let Some(title) = control.take_new_title() {
             self.title = title;
+        }
+        drop(control);
+        if let Some(size) = requested_size {
+            if self.framebuffer.resize(size.width, size.height).is_ok() {
+                self.dirty = true;
+                self.pending_damage = None;
+                let mut resize_control = AppControl::new(
+                    size,
+                    self.cursor,
+                    self.start_instant.elapsed().as_millis() as u64,
+                    &mut self.services,
+                )
+                .with_minimized(self.minimized);
+                handler.on_event(&Event::Resize { size }, &mut resize_control);
+                if resize_control.redraw_requested() {
+                    self.pending_damage =
+                        merge_damage(self.dirty, self.pending_damage, resize_control.dirty_rect());
+                    self.dirty = true;
+                }
+                if resize_control.exit_requested() {
+                    self.exit_requested = true;
+                }
+                self.cursor = resize_control.cursor();
+                if let Some(title) = resize_control.take_new_title() {
+                    self.title = title;
+                }
+            }
         }
     }
 
@@ -401,8 +481,13 @@ impl HeadlessBackend {
             return false;
         }
         let size = Size::new(self.framebuffer.width(), self.framebuffer.height());
-        let mut control =
-            AppControl::new(size, self.cursor, &mut self.services).with_minimized(self.minimized);
+        let mut control = AppControl::new(
+            size,
+            self.cursor,
+            self.start_instant.elapsed().as_millis() as u64,
+            &mut self.services,
+        )
+        .with_minimized(self.minimized);
         {
             let mut renderer = Renderer::new(&mut self.framebuffer);
             if let Some(damage) = self.pending_damage {
