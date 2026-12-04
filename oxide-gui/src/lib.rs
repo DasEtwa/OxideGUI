@@ -25,6 +25,7 @@
 pub mod cache;
 pub mod color;
 pub mod event;
+pub mod expansion;
 pub mod font;
 pub mod framebuffer;
 pub mod layout;
@@ -44,6 +45,10 @@ pub mod prelude {
     pub use crate::color::{Color, Fill, GradientStop, LinearGradient, RadialGradient};
     pub use crate::event::{
         CursorIcon, Event, EventOutcome, KeyCode, LocalTime, Modifiers, MouseButton,
+    };
+    pub use crate::expansion::{
+        CollapseBehavior, Expandable, ExpansionController, ExpansionEasing, ExpansionLifecycle,
+        ExpansionState, LazyContent,
     };
     pub use crate::font::{measure_text, FontStyle, TextAlign, VerticalAlign};
     pub use crate::framebuffer::{DirtyRegion, Framebuffer};

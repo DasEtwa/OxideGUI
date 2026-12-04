@@ -60,6 +60,9 @@ const WS_FIXEDWINDOW: DWORD = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIM
 const CW_USEDEFAULT: i32 = -2147483648i32;
 const SW_SHOW: i32 = 5;
 const GWLP_USERDATA: i32 = -21;
+const SWP_NOMOVE: UINT = 0x0002;
+const SWP_NOZORDER: UINT = 0x0004;
+const SWP_NOACTIVATE: UINT = 0x0010;
 
 const WM_NCCREATE: UINT = 0x0081;
 const WM_NCDESTROY: UINT = 0x0082;
@@ -93,6 +96,7 @@ const WM_CAPTURECHANGED: UINT = 0x0215;
 const HTCLIENT: isize = 1;
 const SIZE_MINIMIZED: usize = 1;
 const TIMER_ID: usize = 1;
+const ANIMATION_TICK_INTERVAL_MS: u32 = 16;
 const GR_GDIOBJECTS: DWORD = 0;
 const GR_USEROBJECTS: DWORD = 1;
 const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
@@ -336,6 +340,15 @@ extern "system" {
     ) -> HWND;
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     fn UpdateWindow(hWnd: HWND) -> BOOL;
+    fn SetWindowPos(
+        hWnd: HWND,
+        hWndInsertAfter: HWND,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: UINT,
+    ) -> BOOL;
     fn DestroyWindow(hWnd: HWND) -> BOOL;
     fn PostQuitMessage(nExitCode: i32);
     fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
@@ -685,6 +698,11 @@ struct WindowState<'a> {
     cursor: CursorIcon,
     min_width: u32,
     min_height: u32,
+    style: DWORD,
+    requested_window_size: Option<Size>,
+    idle_tick_interval_ms: u32,
+    animation_active: bool,
+    timer_update_pending: bool,
     start_instant: Instant,
     last_click_time: Option<Instant>,
     last_click_pos: Point,
@@ -778,6 +796,11 @@ impl PlatformBackend for WindowsBackend {
             cursor: CursorIcon::Default,
             min_width: config.min_width,
             min_height: config.min_height,
+            style,
+            requested_window_size: None,
+            idle_tick_interval_ms: config.tick_interval_ms,
+            animation_active: false,
+            timer_update_pending: false,
             start_instant: Instant::now(),
             last_click_time: None,
             last_click_pos: Point::ZERO,
@@ -869,9 +892,24 @@ fn dispatch_event_to_state(state: &mut WindowState<'_>, event: &Event) -> bool {
     for ev in &batch {
         let mut services = Win32Services { hwnd: state.hwnd };
         let size = Size::new(state.framebuffer.width(), state.framebuffer.height());
-        let mut control =
-            AppControl::new(size, state.cursor, &mut services).with_minimized(state.minimized);
+        let mut control = AppControl::new(
+            size,
+            state.cursor,
+            state.start_instant.elapsed().as_millis() as u64,
+            &mut services,
+        )
+        .with_minimized(state.minimized);
         state.handler.on_event(ev, &mut control);
+
+        if let Some(size) = control.take_requested_window_size() {
+            state.requested_window_size = Some(size);
+        }
+        if let Some(active) = control.take_requested_animation_ticks() {
+            if active != state.animation_active {
+                state.animation_active = active;
+                state.timer_update_pending = true;
+            }
+        }
 
         if let Some(title) = control.take_new_title() {
             let wide = to_wide_null(&title);
@@ -940,8 +978,13 @@ fn paint_state(state: &mut WindowState<'_>) -> bool {
     if state.dirty {
         let mut services = Win32Services { hwnd: state.hwnd };
         let size = Size::new(state.framebuffer.width(), state.framebuffer.height());
-        let mut control =
-            AppControl::new(size, state.cursor, &mut services).with_minimized(state.minimized);
+        let mut control = AppControl::new(
+            size,
+            state.cursor,
+            state.start_instant.elapsed().as_millis() as u64,
+            &mut services,
+        )
+        .with_minimized(state.minimized);
         {
             let mut renderer = crate::renderer::Renderer::new(&mut state.framebuffer);
             if let Some(damage) = state.pending_damage {
@@ -953,6 +996,15 @@ fn paint_state(state: &mut WindowState<'_>) -> bool {
             }
         }
         state.cursor = control.cursor();
+        if let Some(size) = control.take_requested_window_size() {
+            state.requested_window_size = Some(size);
+        }
+        if let Some(active) = control.take_requested_animation_ticks() {
+            if active != state.animation_active {
+                state.animation_active = active;
+                state.timer_update_pending = true;
+            }
+        }
         state.dirty = control.redraw_requested();
         state.pending_damage = control.dirty_rect();
         rendered_dirty = state.framebuffer.dirty_region().rect();
@@ -1240,7 +1292,12 @@ unsafe extern "system" fn wnd_proc(
                             } else {
                                 (raw_w.min(MAX_SHORT_EDGE), raw_h.min(MAX_LONG_EDGE))
                             };
-                            if state.framebuffer.resize(w, h).is_ok() {
+                            let resize_result = if state.animation_active {
+                                state.framebuffer.resize_preserving_capacity(w, h)
+                            } else {
+                                state.framebuffer.resize(w, h)
+                            };
+                            if resize_result.is_ok() {
                                 state.dirty = true;
                                 state.pending_damage = None;
                                 let event = Event::Resize {
@@ -1417,6 +1474,63 @@ unsafe extern "system" fn wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     };
+
+    // Apply application resize requests only after releasing the state borrow. SetWindowPos
+    // synchronously emits WM_SIZE, which re-enters this procedure and resizes the framebuffer.
+    let resize_request = cell.try_borrow_mut().ok().and_then(|mut state| {
+        state
+            .requested_window_size
+            .take()
+            .map(|size| (size, state.style))
+    });
+    if let Some((size, style)) = resize_request {
+        let mut window_rect = RECT {
+            left: 0,
+            top: 0,
+            right: size.width as LONG,
+            bottom: size.height as LONG,
+        };
+        // SAFETY: AdjustWindowRectEx fills a local RECT for the same frame style as creation.
+        let adjusted = unsafe { AdjustWindowRectEx(&mut window_rect, style, 0, 0) } != 0;
+        if adjusted {
+            // SAFETY: hwnd is the live native window; no state borrow is held, so the resulting
+            // synchronous WM_SIZE can safely update the framebuffer and notify the application.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    window_rect.right - window_rect.left,
+                    window_rect.bottom - window_rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    let timer_interval = cell.try_borrow_mut().ok().and_then(|mut state| {
+        if state.timer_update_pending {
+            state.timer_update_pending = false;
+            Some(if state.animation_active {
+                ANIMATION_TICK_INTERVAL_MS
+            } else {
+                state.idle_tick_interval_ms
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(interval_ms) = timer_interval {
+        // SAFETY: hwnd is live; SetTimer updates the existing timer without adding a busy loop.
+        unsafe {
+            if interval_ms == 0 {
+                KillTimer(hwnd, TIMER_ID);
+            } else {
+                SetTimer(hwnd, TIMER_ID, interval_ms, ptr::null());
+            }
+        }
+    }
 
     if should_destroy {
         // SAFETY: `RefCell<WindowState>` borrow was released above before calling DestroyWindow,
