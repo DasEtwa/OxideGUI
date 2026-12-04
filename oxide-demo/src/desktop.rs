@@ -1124,14 +1124,14 @@ impl AppHandler for OxideOsApp {
 
         // 7. Internal Windows (active drag/resize first, then hit-test front-to-back)
         if let Some(interacting_id) = self.wm.interacting_id() {
-            let can_clip_move = matches!(event, Event::MouseMove { .. })
+            let can_clip_geometry = matches!(event, Event::MouseMove { .. })
                 && !self.start_menu_open
                 && !self.context_menu.open
                 && !self.tooltips.is_visible()
                 && !self.settings_app.wallpaper_dropdown.open
                 && !self.image_viewer.preset_dropdown.open
                 && !self.widget_lab.dropdown.open;
-            let before = can_clip_move.then(|| {
+            let before = can_clip_geometry.then(|| {
                 self.wm
                     .compute_visibility(workspace, self.theme.border_radius)
             });
@@ -1141,12 +1141,14 @@ impl AppHandler for OxideOsApp {
                 let old_paint = w.paint_bounds(&self.theme, active);
                 let (res, action) = w.handle_chrome_event(event, workspace);
                 let new_paint = w.paint_bounds(&self.theme, active);
-                let moved = w.rect != old_rect;
+                let geometry_changed = w.rect != old_rect;
                 if let Some(c) = res.cursor {
                     control.set_cursor(c);
                 }
-                if let (WindowAction::Moved, Some(before)) = (action, before) {
-                    if !moved {
+                if let (WindowAction::Moved | WindowAction::Resized, Some(before)) =
+                    (action, before)
+                {
+                    if !geometry_changed {
                         return;
                     }
                     let after = self
@@ -2125,6 +2127,110 @@ mod damage_tests {
                 !partial.render_if_dirty(&mut app),
                 "stationary pointer must not repaint"
             );
+        }
+    }
+
+    #[test]
+    fn resize_damage_preserves_anchors_and_falls_back_when_occlusion_changes() {
+        let size = Size::new(1920, 1080);
+        let workspace = OxideOsApp::workspace_rect(size);
+        for (overlap, upper_left) in [(false, true), (true, true), (false, false)] {
+            let (mut partial, mut app) = desktop(size, overlap);
+            let (mut full, mut reference) = desktop(size, overlap);
+            let window = app.app.wm.get(WIN_CALCULATOR).unwrap();
+            let old = window.rect;
+            let grip = if upper_left {
+                Point::new(old.x + 1, old.y + 1)
+            } else {
+                Point::new(old.right_i32() - 1, old.bottom_i32() - 1)
+            };
+            let down = Event::MouseDown {
+                pos: grip,
+                button: MouseButton::Left,
+                clicks: 1,
+                modifiers: Modifiers::default(),
+            };
+            for (backend, desktop) in [(&mut partial, &mut app), (&mut full, &mut reference)] {
+                backend.dispatch(desktop, &down);
+                assert!(backend.render_if_dirty(desktop));
+            }
+            assert_eq!(app.app.wm.interacting_id().as_deref(), Some(WIN_CALCULATOR));
+
+            // Shrink in isolation, grow over the Widget Lab in the overlap case,
+            // then move back to the original size to expose the covered pixels.
+            let offset = match (overlap, upper_left) {
+                (true, _) => (-175, 16),
+                (false, true) => (35, 16),
+                (false, false) => (-35, -16),
+            };
+            for (dx, dy) in [offset, (0, 0)] {
+                let active = app.app.wm.active_id() == Some(WIN_CALCULATOR);
+                assert!(active, "grabbed calculator should stay active");
+                let before = app
+                    .app
+                    .wm
+                    .compute_visibility(workspace, app.app.theme.border_radius);
+                let old_paint = app
+                    .app
+                    .wm
+                    .get(WIN_CALCULATOR)
+                    .unwrap()
+                    .paint_bounds(&app.app.theme, active);
+                let motion = Event::MouseMove {
+                    pos: Point::new(grip.x + dx, grip.y + dy),
+                    modifiers: Modifiers::default(),
+                };
+                full.dirty = true;
+                partial.dispatch(&mut app, &motion);
+                full.dispatch(&mut reference, &motion);
+                assert!(partial.render_if_dirty(&mut app));
+                assert!(full.render_if_dirty(&mut reference));
+
+                let window = app.app.wm.get(WIN_CALCULATOR).unwrap();
+                if upper_left {
+                    assert_eq!(window.rect.x, old.x + dx);
+                    assert_eq!(window.rect.y, old.y + dy);
+                    assert_eq!(window.rect.right(), old.right());
+                    assert_eq!(window.rect.bottom(), old.bottom());
+                } else {
+                    assert_eq!(window.rect.x, old.x);
+                    assert_eq!(window.rect.y, old.y);
+                    assert_eq!(window.rect.right_i32(), old.right_i32() + dx);
+                    assert_eq!(window.rect.bottom_i32(), old.bottom_i32() + dy);
+                }
+                let after = app
+                    .app
+                    .wm
+                    .compute_visibility(workspace, app.app.theme.border_radius);
+                let lab = app
+                    .app
+                    .wm
+                    .windows()
+                    .iter()
+                    .position(|w| w.id == WIN_WIDGET_LAB)
+                    .unwrap();
+                assert_eq!(
+                    before.surfaces[lab].state != after.surfaces[lab].state,
+                    overlap,
+                    "test must exercise both stable and changing occlusion"
+                );
+                let new_paint = window.paint_bounds(&app.app.theme, active);
+                let expected = if overlap {
+                    partial.framebuffer.bounds()
+                } else {
+                    old_paint.union(new_paint).intersect(workspace).unwrap()
+                };
+                assert_eq!(app.last_clip, expected);
+                assert!(
+                    partial.framebuffer.as_argb_slice() == full.framebuffer.as_argb_slice(),
+                    "resize diverged from a full redraw (overlap={overlap}, dx={dx})"
+                );
+                partial.dispatch(&mut app, &motion);
+                assert!(
+                    !partial.render_if_dirty(&mut app),
+                    "unchanged bounds must not repaint"
+                );
+            }
         }
     }
 

@@ -79,12 +79,13 @@ pub mod prelude {
         compute_visibility, rect_subtract, OcclusionTracker, RenderEfficiencyStats,
         SurfaceDescriptor, VisibilityReport, VisibilityResult, VisibilityState,
     };
+    pub use crate::widget::Sparkline;
     pub use crate::widget::{
         Button, ButtonVariant, Checkbox, ClipboardProvider, Container, ContextMenu, Dropdown,
         FocusManager, IconButton, ImageFit, ImageView, InternalWindow, Label, MemoryClipboard,
-        MenuItem, ModalButton, ModalDialog, Orientation, Panel, PasswordInput, ProgressBar,
-        RadioGroup, ScrollContainer, Scrollbar, Slider, TabBar, TabItem, TextArea, TextInput,
-        ToggleButton, ToggleStyle, TooltipManager, TooltipRequest, Widget, WidgetContext, WidgetId,
-        WidgetState, WindowAction, WindowManager,
+        MenuItem, Meter, MeterEasing, MeterMotion, MeterShape, ModalButton, ModalDialog,
+        Orientation, Panel, PasswordInput, ProgressBar, RadioGroup, ScrollContainer, Scrollbar,
+        Slider, TabBar, TabItem, TextArea, TextInput, ToggleButton, ToggleStyle, TooltipManager,
+        TooltipRequest, Widget, WidgetContext, WidgetId, WidgetState, WindowAction, WindowManager,
     };
 }
