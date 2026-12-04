@@ -1170,6 +1170,7 @@ unsafe extern "system" fn wnd_proc(
     let cell = &*ptr;
 
     let mut should_destroy = false;
+    let mut default_processing = false;
     let lresult = {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1208,7 +1209,8 @@ unsafe extern "system" fn wnd_proc(
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                default_processing = true;
+                0
             }
             WM_SIZE => {
                 if wparam == SIZE_MINIMIZED {
@@ -1270,7 +1272,8 @@ unsafe extern "system" fn wnd_proc(
                     SetCursor(load_system_cursor(state.cursor));
                     1
                 } else {
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                    default_processing = true;
+                    0
                 }
             }
             WM_MOUSEMOVE => {
@@ -1363,11 +1366,8 @@ unsafe extern "system" fn wnd_proc(
                     repeat,
                 };
                 should_destroy = dispatch_event_to_state(&mut state, &event);
-                if msg == WM_SYSKEYDOWN && !should_destroy {
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
-                } else {
-                    0
-                }
+                default_processing = msg == WM_SYSKEYDOWN && !should_destroy;
+                0
             }
             WM_KEYUP | WM_SYSKEYUP => {
                 let event = Event::KeyUp {
@@ -1414,7 +1414,10 @@ unsafe extern "system" fn wnd_proc(
                 should_destroy = true;
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                default_processing = true;
+                0
+            }
         }
     };
 
@@ -1422,6 +1425,11 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: `RefCell<WindowState>` borrow was released above before calling DestroyWindow,
         // so synchronous WM_DESTROY / WM_NCDESTROY teardown executes cleanly without aliasing.
         DestroyWindow(hwnd);
+    } else if default_processing {
+        // Default handling can synchronously re-enter this procedure. In particular,
+        // maximizing and restoring deliver WM_SIZE before DefWindowProcW returns.
+        // Release the state borrow first so the nested resize reaches the framebuffer.
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     lresult
 }

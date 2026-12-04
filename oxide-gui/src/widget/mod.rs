@@ -9,7 +9,9 @@
 pub mod buttons;
 pub mod containers;
 pub mod inputs;
+pub mod meter;
 pub mod overlays;
+pub mod sparkline;
 pub mod text;
 pub mod window;
 
@@ -26,9 +28,11 @@ pub use buttons::{
 };
 pub use containers::{Container, ImageFit, ImageView, Panel, TabBar, TabItem};
 pub use inputs::{Label, Orientation, ProgressBar, ScrollContainer, Scrollbar, Slider};
+pub use meter::{Meter, MeterEasing, MeterMotion, MeterShape};
 pub use overlays::{
     ContextMenu, Dropdown, MenuItem, ModalButton, ModalDialog, TooltipManager, TooltipRequest,
 };
+pub use sparkline::Sparkline;
 pub use text::{PasswordInput, TextArea, TextInput};
 pub use window::{InternalWindow, WindowAction, WindowManager};
 

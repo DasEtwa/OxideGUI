@@ -758,6 +758,74 @@ impl<'a> Renderer<'a> {
         self.fb.mark_dirty(clipped);
     }
 
+    /// Paints the track and its clockwise fill in one pass so translucent colors
+    /// are not double-blended at the track edges.
+    pub(crate) fn draw_meter_ring(
+        &mut self,
+        bounds: Rect,
+        fraction: f32,
+        track: Color,
+        fill: Color,
+    ) {
+        use std::f32::consts::TAU;
+
+        if self.opacity <= 0.0 {
+            return;
+        }
+        let Some(clipped) = bounds.intersect(self.fb.current_clip()) else {
+            return;
+        };
+        let diameter = bounds.width.min(bounds.height) as f32;
+        let outer = diameter * 0.5;
+        let thickness = (diameter * 0.10).clamp(1.0, outer.max(1.0));
+        let inner = (outer - thickness).max(0.0);
+        let cx = bounds.x as f32 + bounds.width as f32 * 0.5;
+        let cy = bounds.y as f32 + bounds.height as f32 * 0.5;
+        let min_sq = (inner - 1.0).max(0.0).powi(2);
+        let max_sq = (outer + 1.0).powi(2);
+        let sweep = fraction * TAU;
+        for y in clipped.y..clipped.bottom_i32() {
+            let dy = y as f32 + 0.5 - cy;
+            for x in clipped.x..clipped.right_i32() {
+                let dx = x as f32 + 0.5 - cx;
+                let dsq = dx * dx + dy * dy;
+                if dsq < min_sq || dsq > max_sq {
+                    continue;
+                }
+                let radius = dsq.sqrt();
+                let mut d = radius - outer;
+                if inner > 0.0 {
+                    d = d.max(inner - radius);
+                }
+                let coverage = aa_coverage(d);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let color = if fraction <= 0.0 {
+                    track
+                } else if fraction >= 1.0 {
+                    fill
+                } else {
+                    let angle = dx.atan2(-dy).rem_euclid(TAU);
+                    let angular_distance = if angle <= sweep {
+                        -angle.min(sweep - angle)
+                    } else {
+                        (angle - sweep).min(TAU - angle)
+                    };
+                    track.lerp(fill, aa_coverage(angular_distance * radius))
+                };
+                if color.a > 0 {
+                    self.fb.blend_pixel_in_bounds(
+                        x as usize,
+                        y as usize,
+                        self.apply_opacity(color).mul_alpha(coverage),
+                    );
+                }
+            }
+        }
+        self.fb.mark_dirty(clipped);
+    }
+
     /// Fills an anti-aliased ellipse inscribed within `rect`.
     pub fn fill_ellipse(&mut self, rect: Rect, fill: impl Into<Fill>) {
         if rect.is_empty() || self.opacity <= 0.0 {

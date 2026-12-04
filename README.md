@@ -2,7 +2,7 @@
 
 **A lightweight, dependency-free 2D GUI framework, built from the ground up in Rust.**
 
-`Rust 2021` · `v0.1.0` · `Software rendering` · `Experimental`
+`Rust 2021` · `v0.0.1-beta` · `Software rendering` · `Experimental`
 
 OxideGUI explores how much of a graphical interface stack can be built using the Rust standard library, without relying on third-party GUI toolkits, rendering engines, or image libraries. The project combines a reusable GUI library with a fictional desktop environment that exercises its public API.
 
@@ -73,7 +73,7 @@ The demo exercises internal windows, wallpapers, theme switching, input handling
 Install a recent Rust toolchain with Cargo. The project uses Rust edition 2021; a minimum supported Rust version has not yet been established. A suitable native linker/toolchain is required for the Windows GUI build.
 
 ```sh
-git clone https://github.com/DasEtwa/OxideGUI.git
+git clone --branch v0.0.1-beta https://github.com/DasEtwa/OxideGUI.git
 cd OxideGUI
 cargo build --workspace
 ```
@@ -86,7 +86,7 @@ cargo build --workspace
 cargo run --release -p oxide-demo
 ```
 
-Open the Resource Monitor at startup:
+Open the Resource Monitor at startup. Its chart shows the demo process working set over the last 60 one-second slots. Missing readings leave gaps; it does not show system-wide RAM usage.
 
 ```sh
 cargo run --release -p oxide-demo -- --diagnostics
@@ -96,6 +96,31 @@ Launch and automatically exit after a short smoke-test interval:
 
 ```sh
 cargo run --release -p oxide-demo -- --smoke-exit-ms 1500
+```
+
+Preview the animated bar and ring meters (Windows). This uses simulated metrics;
+Space toggles reduced motion. Apps supply the readings and choose the
+animation duration and easing separately from the display shape.
+
+```sh
+cargo run -p oxide-gui --example resource_meter
+```
+
+
+### Instance Manager example
+
+A small consumer of OxideGUI's public API: a scrollable list, keyboard or mouse
+selection, status details, and one simulated action. All data is local to the
+example; it does not connect to MOOS or change any real instances. The model
+does not depend on OxideGUI types.
+
+Run on Windows. Use the wheel or scrollbar, Up/Down to select, and Tab then
+Enter or Space to activate the action. Pass `-- --empty` to preview the empty
+state.
+
+```sh
+cargo run -p oxide-gui --example manager_mvp
+cargo test --locked -p oxide-gui --example manager_mvp
 ```
 
 ### Test and benchmark
